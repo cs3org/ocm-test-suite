@@ -43,6 +43,18 @@ export function getFileRow(fileName: string): Cypress.Chainable<JQuery<HTMLEleme
     .should("be.visible");
 }
 
+function visibleButtonLabel(button: HTMLElement): string {
+  const text = button.ownerDocument.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+  let label = "";
+  while (text.nextNode()) {
+    const parent = text.currentNode.parentElement;
+    if (parent && !parent.closest("svg, .hidden-visually") && Cypress.$(parent).is(":visible")) {
+      label += text.currentNode.textContent;
+    }
+  }
+  return label.trim();
+}
+
 export function fileRowShowsSharedBadge(
   fileName: string,
   $body: JQuery<HTMLElement>,
@@ -52,7 +64,11 @@ export function fileRowShowsSharedBadge(
   if ($row.length === 0 || !$row.is(":visible")) {
     return false;
   }
-  return /\bShared\b/i.test($row.text());
+  const action = '[data-cy-files-list-row-action="sharing-status"]';
+  return $row
+    .find(`button${action}, ${action} button`)
+    .toArray()
+    .some((button) => /^Shared$/i.test(visibleButtonLabel(button)));
 }
 
 export function ensureFileExists(

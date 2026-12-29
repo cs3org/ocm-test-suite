@@ -6,7 +6,7 @@ in Docker.
 
 ## Invoke via the ocmts CLI
 
-Always invoke Cypress through the `ocmts` CLI so service stacks,
+Run matrix specs through the `ocmts` CLI so service stacks,
 artifact directories, matrix selection, and credentials are wired
 correctly.
 
@@ -16,9 +16,7 @@ nu scripts/ocmts.nu test cypress suite ...   # full enabled matrix sequentially
 nu scripts/ocmts.nu services up run ...      # one cell start-to-finish (up + run + down)
 ```
 
-Direct host Cypress without `ocmts` is not a supported path; specs
-require the injected `CYPRESS_proof_cell` env value that `ocmts`
-provides.
+Matrix specs require the `CYPRESS_proof_cell` value that `ocmts` provides.
 
 ## Not the same as the Nushell unit tests
 
@@ -32,6 +30,8 @@ nothing to do with the Cypress specs in this directory.
 
 - `e2e/<flow>/` per-flow Cypress specs (login, share-with,
   contact-token, contact-wayf).
+- `e2e/isolated/` helper specs use static markup outside the matrix.
+  Run them with `bunx cypress run --spec 'cypress/e2e/isolated/*.cy.ts'`.
 - `support/` shared helpers (commands, evidence, env access).
 - `cypress.config.js` Cypress configuration with the strict policies
   documented in the repo root `README.md` (no `cy.origin`,

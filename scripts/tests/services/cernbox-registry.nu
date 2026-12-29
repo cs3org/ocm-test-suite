@@ -6,7 +6,7 @@
 const SUITE_PATH = path self
 
 use ../../lib/compose/cernbox-env.nu [cernbox-reva-env-lines]
-use ../../lib/services/readiness.nu [wait-readiness]
+use ../../lib/services/readiness.nu [sample-readiness wait-readiness]
 use ../../lib/services/reva-registry.nu [
     registry-parties
     registry-readiness-state
@@ -47,8 +47,8 @@ def two-digit [n: int] {
 }
 
 def container-id [n: int] {
-    let prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    $"sha256:($prefix)(two-digit $n)"
+    let suffix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    $"sha256:(two-digit $n)($suffix)"
 }
 
 def revad-ip [n: int] {
@@ -97,8 +97,9 @@ def party-fixtures [
     project: string = "",
 ] {
     let services = ($REVAD_MODES | each {|mode| $"($role)-revad-($mode)"})
+    let offset = if $role == "receiver" { 30 } else { 0 }
     let rows = ($services | enumerate | each {|e|
-        let n = $e.index + 1
+        let n = $offset + $e.index + 1
         let restarts = if ($e.item | str ends-with "-gateway") { $gateway_restarts } else { 0 }
         {
             service: $e.item,
@@ -110,8 +111,8 @@ def party-fixtures [
     let broker = $"($role)-revad-registry"
     let with_broker = ($rows | append {
         service: $broker,
-        id: (container-id 13),
-        ip: "10.51.0.20",
+        id: (container-id ($offset + 13)),
+        ip: (revad-ip ($offset + 20)),
         restarts: 0,
     })
     {
@@ -196,9 +197,13 @@ case "$*" in
     cat "$fix/ps.jsonl"
     exit 0
     ;;
+  *image\ inspect\ --format*receiver:fixture)
+    cat "$fix/receiver-id.txt"
+    exit 0
+    ;;
   *image\ inspect\ --format*)
     cat "$fix/image-id.txt"
-    exit 0
+    exit "${FAKE_REG_IMAGE_EXIT:-0}"
     ;;
   *image\ inspect*)
     exit 1
@@ -209,7 +214,7 @@ case "$*" in
     else
       cat "$fix/inspect.json"
     fi
-    exit 0
+    exit "${FAKE_REG_INSPECT_EXIT:-0}"
     ;;
   *exec*)
     if [ -n "${FAKE_REG_STDERR:-}" ]; then
@@ -219,6 +224,10 @@ case "$*" in
       *healthz*)
         cat "$fix/healthz.json"
         exit 0
+        ;;
+      *receiver-revad-registry*connz*)
+        cat "$fix/receiver-connz.json"
+        exit "${FAKE_REG_CONN_EXIT:-0}"
         ;;
       *connz*)
         cat "$fix/connz.json"
@@ -293,7 +302,7 @@ def registry-ctx [artifacts_base: string, cell: record, execution_id: string] {
     {
         artifacts_base: $artifacts_base,
         execution_id: $execution_id,
-        stack_id: $"ocmts-reg-($execution_id)",
+        stack_id: $EXEC_PROJECT,
         env_file: "",
         cell: $cell,
     }
@@ -434,6 +443,7 @@ def test-registry-parties-non-cernbox-no-docker [] {
             is_two_party: true,
         } "20260101t000000-aabbccdd")
         let got = (with-env $env_map {
+            sample-readiness $ctx ["compose.yml"] (reva-registry-provider) | ignore
             wait-gate $ctx ["compose.yml"] --phase "platform-ready"
         })
         let log = (read-log $tmp)
@@ -444,7 +454,7 @@ def test-registry-parties-non-cernbox-no-docker [] {
                 "non-CERNBox wait does not write the readiness store")
             (assert-truthy (not ((downloads-receipt $art) | path exists))
                 "non-CERNBox wait does not write a downloads receipt")
-            (assert-eq ($log | str trim) "" "non-CERNBox wait invokes no docker command")
+            (assert-eq ($log | str trim) "" "non-CERNBox sample and wait invoke no docker command")
         ]
     }
 }
@@ -506,6 +516,133 @@ def test-readiness-connections [] {
         (assert-eq $truncated.reasons ["monitor-truncated"] "connz total above the page is monitor-truncated")
         (assert-eq $broker.reasons ["broker-unhealthy"] "connz error is broker-unhealthy")
     ]
+}
+
+def pair-env [tmp: string] {
+    let env_map = (fake-env $tmp {})
+    let dir = $env_map.FAKE_REG_DIR
+    let sender = (party-fixtures "sender" 0)
+    let receiver = (party-fixtures "receiver" 0)
+    $sender.ps | append $receiver.ps | update ID {|row| $row.ID | str substring 7..<19}
+        | to json | save --force ($dir | path join "ps.jsonl")
+    $sender.inspect | append $receiver.inspect | reverse | update 0 {|row| $row | reject RestartCount}
+        | to json | save --force ($dir | path join "inspect.json")
+    {services: ($sender.config_services | merge $receiver.config_services)}
+        | to json | save --force ($dir | path join "compose-config.json")
+    healthy-connz $receiver.ips | to json | save --force ($dir | path join "receiver-connz.json")
+    $env_map
+}
+
+def sample-pair [] {
+    let cell = {sender_platform: "cernbox", receiver_platform: "cernbox", is_two_party: true}
+    sample-readiness (registry-ctx "" $cell "pair") ["compose.yml"] (reva-registry-provider)
+}
+
+def test-pair-queries [] {
+    test-log "\n[test-pair-queries]"
+    with-tmp-dir {|tmp|
+        let env_map = (pair-env $tmp)
+        let sample = (with-env $env_map { sample-pair })
+        let calls = (read-log $tmp | lines)
+        let expected = (open --raw ($env_map.FAKE_REG_DIR | path join "ps.jsonl") | from json | get ID | sort)
+        let batches = ($calls | where {|line| $line =~ '^inspect '})
+        let inspected = ($batches | each {|line| $line | split row " " | skip 1 | sort})
+        let counts = ([' ps -a' ' config ' '^image inspect ' ' exec '] | each {|pattern|
+            $calls | where {|line| $line =~ $pattern} | length
+        })
+        [
+            (assert-eq $sample.reasons [] "both sites pass with a State restart count fallback")
+            (assert-eq $counts [1 1 1 6] "one listing, config and image lookup plus six monitor reads")
+            (assert-truthy ($inspected == [$expected]) "one inspection covers exactly the two sites")
+        ]
+    }
+}
+
+def test-pair-fresh-images [] {
+    test-log "\n[test-pair-fresh-images]"
+    with-tmp-dir {|tmp|
+        let env_map = (pair-env $tmp)
+        let dir = $env_map.FAKE_REG_DIR
+        let before = (with-env $env_map { sample-pair })
+        let other = ($IMAGE_ID | str replace --all "b" "c")
+        $other | save ($dir | path join "receiver-id.txt")
+        let config = ($dir | path join "compose-config.json")
+        let services = (open $config | get services)
+        let receiver = ($services | columns | where {|name| $name | str starts-with "receiver-"})
+        {services: ($services | update cells --columns $receiver {|| {image: "receiver:fixture"}})}
+            | to json | save --force $config
+        let stale = (with-env $env_map { sample-pair })
+        let path = ($dir | path join "inspect.json")
+        let rows = (open $path | each {|row|
+            if ($row.Config.Hostname | str starts-with "receiver-") { $row | update Image $other } else { $row }
+        })
+        $rows | to json | save --force $path
+        let after = (with-env $env_map { sample-pair })
+        [
+            (assert-eq $stale.reasons ["receiver:image-mismatch"] "only the receiver image is stale")
+            (assert-eq $after.parties.image_id [$IMAGE_ID $other] "each role resolves its own image")
+            (assert-truthy ($before.identity != $after.identity) "a changed image breaks sample stability")
+        ]
+    }
+}
+
+def test-pair-failed-reads [] {
+    test-log "\n[test-pair-failed-reads]"
+    with-tmp-dir {|tmp|
+        let env_map = (pair-env $tmp)
+        let monitor = (with-env ($env_map | insert FAKE_REG_CONN_EXIT "1") { sample-pair })
+        let image = (with-env ($env_map | insert FAKE_REG_IMAGE_EXIT "1") { sample-pair })
+        let path = ($env_map.FAKE_REG_DIR | path join "inspect.json")
+        let rows = (open $path)
+        let invalid = {
+            "missing row": ($rows | drop 1),
+            "duplicate row": ($rows | update 1 $rows.0),
+            "foreign project": ($rows | update 0.Config.Labels."com.docker.compose.project" "old"),
+            "short ID": ($rows | update 0.Id ($rows.0.Id | str substring 0..<19)),
+            "boolean restart count": ($rows | update 1.RestartCount false),
+            "fractional restart count": ($rows | update 1.RestartCount 0.5),
+            "null restart count": ($rows | update 1.RestartCount null),
+        }
+        $invalid | transpose case rows | each {|bad|
+            $bad.rows | to json | save --force $path
+            let s = (with-env $env_map { sample-pair })
+            assert-truthy ((not $s.ok) and ($s.parties == []) and ($s.identity == {})) $"inspection rejects ($bad.case)"
+        } | append [
+            (assert-eq $monitor.reasons ["receiver:monitor-unavailable"] "failed monitor output is ignored")
+            (assert-eq $image.reasons ["sender:image-mismatch" "receiver:image-mismatch"] "shared image failure")
+        ]
+    }
+}
+
+def test-pair-query-errors [] {
+    test-log "\n[test-pair-query-errors]"
+    with-tmp-dir {|tmp|
+        let env_map = (pair-env $tmp)
+        let command = $"source ($SUITE_PATH | to nuon); sample-pair | to json --raw"
+        let run = {|extra| with-env ($env_map | merge $extra) { ^nu -c $command | complete }}
+        let dir = $env_map.FAKE_REG_DIR
+        let ps = ($dir | path join "ps.jsonl")
+        let listing = (do $run {FAKE_REG_PS_FAIL: "1", FAKE_REG_STDERR: $LEAK_TOKEN})
+        let inspect = (do $run {FAKE_REG_INSPECT_EXIT: "124"})
+        $LEAK_TOKEN | save --force ($dir | path join "inspect.json")
+        let malformed = (do $run {})
+        let lines = (open --raw $ps | from json | each {|row| $row | to json --raw})
+        $lines | append $LEAK_TOKEN | str join "\n" | save --force $ps
+        let runs = [$listing $inspect $malformed (do $run {})]
+        [
+            (assert-truthy ($runs | all {|r|
+                ($r.exit_code == 0) and (($r.stdout | from json) == {
+                    ok: false, reasons: ["sender:compose-query" "receiver:compose-query"], identity: {}, parties: []
+                })
+            }) "failed reads return only the allowed reasons")
+            (assert-eq ($runs | each {|r| $r.stderr | str trim | str replace -r 'elapsed_ms=\d+$' 'elapsed_ms=N'}) [
+                "registry compose-ps roles=sender,receiver exit=1 elapsed_ms=N"
+                "registry inspect roles=sender,receiver timeout exit=124 elapsed_ms=N"
+                "registry inspect roles=sender,receiver parse exit=0 elapsed_ms=N"
+                "registry compose-ps roles=sender,receiver parse exit=0 elapsed_ms=N"
+            ] "one safe diagnostic identifies the failed read")
+        ]
+    }
 }
 
 def test-wait-timeout-and-compose-query [] {
@@ -953,6 +1090,10 @@ def main [] {
         | append (test-readiness-healthy-and-js-off)
         | append (test-readiness-bucket-ttl-messages-watchers)
         | append (test-readiness-connections)
+        | append (test-pair-queries)
+        | append (test-pair-fresh-images)
+        | append (test-pair-failed-reads)
+        | append (test-pair-query-errors)
         | append (test-wait-timeout-and-compose-query)
         | append (test-wait-restarts-and-retries)
         | append (test-env-lines-follow-constants)

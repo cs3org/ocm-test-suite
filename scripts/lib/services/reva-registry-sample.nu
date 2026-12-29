@@ -4,6 +4,7 @@
 use ./records.nu [is-record]
 use ./reva-registry-docker.nu [
     compose-ps
+    compose-services
     compose-tail
     find-slim
     inspect-ids
@@ -45,7 +46,7 @@ def judge-revad [
             $reasons = ($reasons | append "process-count")
             continue
         }
-        let slim = (find-slim $inspected ($matches | first | get id))
+        let slim = (find-slim $inspected ($matches | first))
         if $slim == null {
             $reasons = ($reasons | append "process-count")
             continue
@@ -94,23 +95,18 @@ def judge-revad [
     }
 }
 
-def fetch-monitor [ctx: record, files: list<string>, service: string, path: string] {
-    let tail = (compose-tail $ctx $files)
-    if $tail == null {
-        return null
-    }
+def fetch-monitor [compose: list<string>, service: string, path: string] {
     let url = $"http://127.0.0.1:8222($path)"
     let argv = (
-        ["docker" "compose"]
-        | append $tail
+        $compose
         | append ["exec" "-T" $service "wget" "-T" "3" "-qO-" $url]
     )
     let run = (run-capped $argv)
     let body = ($run.stdout | str trim)
-    if ($body | is-empty) {
+    if ($run.exit_code != 0) or ($body | is-empty) {
         return null
     }
-    let parsed = (try { $body | from json } catch { null })
+    let parsed = (try { $body | from json --strict } catch { null })
     if (is-record $parsed) { $parsed } else { null }
 }
 
@@ -159,43 +155,25 @@ def identity-of [parties: list, bindings: list] {
 }
 
 def collect-party [
-    ctx: record,
-    files: list<string>,
-    role: string,
+    compose: list<string>,
+    target: record,
+    ps_rows: list,
+    inspected: list,
+    image_id: string,
     spec: record,
     reason_order: list<string>,
     check_state: closure,
     watcher_count: closure,
 ] {
-    let services = (revad-services $role $spec.revad_modes)
-    if ($services | length) != $spec.processes {
-        return {reasons: ["process-count"], party: null, ips: []}
-    }
-    let broker = (broker-service $role)
-    let ps_rows = (compose-ps $ctx $files)
-    if $ps_rows == null {
-        return {reasons: ["compose-query"], party: null, ips: []}
-    }
-    let wanted = ($services | append $broker)
-    let ids = (
-        $ps_rows
-        | where {|row| $row.service in $wanted}
-        | each {|row| $row.id}
-    )
-    let inspected = (inspect-ids $ids)
-    if $inspected == null {
-        return {reasons: ["compose-query"], party: null, ips: []}
-    }
-    let image_ref = (intended-image-ref $ctx $files $services)
-    let image_id = (resolved-image-id $image_ref)
-    let revad = (judge-revad $services $ps_rows $inspected $image_id $spec.processes)
+    let broker = $target.broker
+    let revad = (judge-revad $target.services $ps_rows $inspected $image_id $spec.processes)
     mut reasons = $revad.reasons
 
     let broker_ps = (find-ps $ps_rows $broker)
     let broker_slim = if $broker_ps == null {
         null
     } else {
-        find-slim $inspected $broker_ps.id
+        find-slim $inspected $broker_ps
     }
     if ($broker_slim == null) or ($broker_slim.status != "running") or ($broker_slim.health != "healthy") {
         $reasons = ($reasons | append "broker-unhealthy")
@@ -208,9 +186,9 @@ def collect-party [
 
     mut watchers = 0
     if ($broker_slim != null) and ($broker_slim.status == "running") {
-        let healthz = (fetch-monitor $ctx $files $broker $spec.healthz_path)
-        let connz = (fetch-monitor $ctx $files $broker $spec.connz_path)
-        let jsz = (fetch-monitor $ctx $files $broker $spec.jsz_path)
+        let healthz = (fetch-monitor $compose $broker $spec.healthz_path)
+        let connz = (fetch-monitor $compose $broker $spec.connz_path)
+        let jsz = (fetch-monitor $compose $broker $spec.jsz_path)
         $reasons = ($reasons | append (healthz-reasons $healthz))
         if ($connz == null) or ($jsz == null) {
             $reasons = ($reasons | append "monitor-unavailable")
@@ -230,7 +208,7 @@ def collect-party [
     {
         reasons: [],
         party: {
-            role: $role,
+            role: $target.role,
             processes: $spec.processes,
             connections: $spec.processes,
             watchers: $watchers,
@@ -245,6 +223,11 @@ def collect-party [
     }
 }
 
+def failed-sample [roles: list<string>, reason: string] {
+    let reasons = ($roles | each {|role| $"($role):($reason)"})
+    {ok: false, reasons: $reasons, identity: {}, parties: []}
+}
+
 export def collect-cernbox-sample [
     ctx: record,
     files: list<string>,
@@ -254,12 +237,47 @@ export def collect-cernbox-sample [
     check_state: closure,
     watcher_count: closure,
 ] {
+    if ($roles | is-empty) {
+        return {ok: true, reasons: [], identity: (identity-of [] []), parties: []}
+    }
+    if ($spec.revad_modes | length) != $spec.processes {
+        return (failed-sample $roles "process-count")
+    }
+    let targets = ($roles | each {|role|
+        {role: $role, services: (revad-services $role $spec.revad_modes), broker: (broker-service $role)}
+    })
+    let tail = (compose-tail $ctx $files)
+    if $tail == null {
+        return (failed-sample $roles "compose-query")
+    }
+    let compose = (["docker" "compose"] | append $tail)
+    let ps_rows = (compose-ps $compose $roles)
+    if $ps_rows == null {
+        return (failed-sample $roles "compose-query")
+    }
+    let wanted = ($targets | each {|t| $t.services | append $t.broker} | flatten)
+    let ids = ($ps_rows | where {|row| $row.service in $wanted} | each {|row| $row.id} | uniq)
+    let inspected = (inspect-ids $ids $roles ($ctx.stack_id | str trim))
+    if $inspected == null {
+        return (failed-sample $roles "compose-query")
+    }
+    let specs = (compose-services $compose $roles)
+    if $specs == null {
+        return (failed-sample $roles "image-mismatch")
+    }
+    let planned = ($targets | each {|t| $t | insert ref (intended-image-ref $specs $t.services)})
+    let images = ($planned.ref | uniq | reduce --fold {} {|ref, ids|
+        let affected = ($planned | where {|t| $t.ref == $ref} | get role)
+        $ids | insert $ref (resolved-image-id $ref $affected)
+    })
     mut reasons = []
     mut parties = []
     mut bindings = []
-    for role in $roles {
+    for target in $planned {
+        let role = $target.role
+        let image_id = ($images | get $target.ref)
         let one = (try {
-            (collect-party $ctx $files $role $spec $reason_order
+            (collect-party $compose $target $ps_rows $inspected $image_id $spec $reason_order
                 $check_state $watcher_count)
         } catch {
             {reasons: ["readiness-check"], party: null, ips: []}

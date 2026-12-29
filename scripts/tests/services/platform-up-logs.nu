@@ -1002,11 +1002,17 @@ def write-up-entrypoint-fixtures [dir: string] {
             Id: $row.id,
             RestartCount: 0,
             Image: $UP_IMAGE_ID,
-            Config: {Hostname: $row.service, Labels: {"com.docker.compose.service": $row.service}},
+            Config: {
+                Hostname: $row.service,
+                Labels: {
+                    "com.docker.compose.service": $row.service,
+                    "com.docker.compose.project": "__COMPOSE_PROJECT__",
+                },
+            },
             State: {Status: "running", Health: {Status: "healthy"}, RestartCount: 0},
-            NetworkSettings: {Networks: {ocm-net: {IPAddress: $row.ip}}},
+            NetworkSettings: {Networks: {__COMPOSE_PROJECT__: {IPAddress: $row.ip}}},
         }
-    } | to json) | save --force ($dir | path join "inspect.json")
+    } | to json) | save --force ($dir | path join "inspect.template.json")
     let services = ($rows | reduce --fold {} {|row, acc| $acc | upsert $row.service {image: "cernbox-revad:fixture"}})
     {services: $services} | to json | save --force ($dir | path join "compose-config.json")
     $UP_IMAGE_ID | save --force ($dir | path join "image-id.txt")
@@ -1087,7 +1093,15 @@ case "$*" in
     exit 0
     ;;
   *\ up\ -d\ --wait*)
-    exit 0
+    # Bind inspect rows to the project that created the containers.
+    while [ "$#" -gt 1 ]; do
+      if [ "$1" = "-p" ]; then
+        sed "s/__COMPOSE_PROJECT__/$2/g" "$fix/inspect.template.json" > "$fix/inspect.json"
+        exit $?
+      fi
+      shift
+    done
+    exit 1
     ;;
   *\ down\ *)
     exit 0
